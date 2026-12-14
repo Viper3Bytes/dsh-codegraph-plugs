@@ -1,0 +1,40 @@
+{
+  "name": "dsh-plugin-codegraph-index",
+  "version": "0.1.0",
+  "description": "Prefer a workspace's CodeGraph index for code lookup, and fall back to the built-in file tools when the working directory has no index.",
+  "type": "module",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Viper3Bytes/dsh-codegraph-plugs.git"
+  },
+  "homepage": "https://github.com/Viper3Bytes/dsh-codegraph-plugs",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "dsh-bundle",
+    "codegraph",
+    "code-intelligence"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

@@ -1,0 +1,29 @@
+# Bundle patch for dsh-plugin-codegraph-index.
+#
+# Two rows: the CodeGraph MCP server, and the policy plugin that steers the
+# model to it. Row ids and the package name are unique so a profile can address
+# them from its own patch layer.
+- insert:
+    - id: mcp-codegraph
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: codegraph
+        transport: stdio
+        command: codegraph
+        args: ['serve', '--mcp']
+        # The server exposes codegraph_explore alone by default; name the
+        # per-symbol tools explicitly so the model can reach them.
+        env:
+          CODEGRAPH_MCP_TOOLS: 'explore,node,search,callers,callees,impact,files,status'
+        toolCallTimeoutMs: 120000
+        # A machine without the codegraph binary still boots the harness; the
+        # policy section tells the model to fall back when the tools are absent.
+        failOnStartupError: false
+
+    - id: codegraph-code-lookup-policy
+      name: 'dsh-plugin-codegraph-index'
+      config:
+        serverName: codegraph
+        # Between TOOL_BASH (1000) and TOOL_READ (1100): the policy is read
+        # before the built-in file-tool documentation.
+        sectionOrder: 1050

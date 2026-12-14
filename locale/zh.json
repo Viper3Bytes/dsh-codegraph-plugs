@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "CodeGraph 索引优先",
+    "description": "检测工作目录的 CodeGraph 索引：有索引时优先用 codegraph_explore 查代码，无索引时回退到 read/grep/glob。"
+  }
+}
