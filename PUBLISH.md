@@ -57,11 +57,11 @@ Bump `version` before every later publish: npm never overwrites a version.
 
 ## 3. Point the profile at the published package
 
-The local profile currently depends on this directory by
-`link:/home/shanzhu/code/arm_p7/code/p7/plugins/dsh-codegraph-index`. After the
-first publish, remove and reinstall the bundle from the Plugins page (or
-`dsh plugin --profile <name> add dsh-plugin-codegraph-index`) so the profile
-tracks the registry copy instead of a path that exists on one machine.
+The local profile used to depend on this directory by a `link:` path; it now
+tracks the registry copy. To move a profile over the same way, remove and
+reinstall the bundle from the Plugins page (or
+`dsh plugin --profile <name> add dsh-plugin-codegraph-index`) so it stops
+depending on a path that exists on one machine.
 
 ## 4. PR one entry into the curated registry
 
