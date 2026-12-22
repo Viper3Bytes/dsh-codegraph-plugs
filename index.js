@@ -13,6 +13,11 @@
  * harness' public evidence of the connection. Without that evidence the
  * prompt no longer promises tools the model cannot call.
  *
+ * The same rendered system prompt is folded into a session projection, and
+ * the Web UI renders that projection as a compact status pill. The projection
+ * is Host-computed: the browser never needs filesystem or tool-registry
+ * access to answer "is CodeGraph active, and will the next request use it?".
+ *
  * @module dsh-plugin-codegraph-index
  */
 import { existsSync } from 'node:fs'
@@ -22,7 +27,17 @@ import { dirname, join } from 'node:path'
 export const inject = ['systemPrompt']
 
 const SECTION_NAME = 'codegraph:code-lookup-policy'
+const STATUS_PROJECTION_KEY = 'codegraphStatus'
 const INDEX_DB = join('.codegraph', 'codegraph.db')
+
+// The prompt text and its parser share these strings. The Web UI derives its
+// state from the latest rendered system prompt rather than from the current
+// file system, so an old prompt can never be presented as a new live probe.
+const INDEXED_HEADING = '## Code lookup: this workspace has a CodeGraph index'
+const INDEXED_INACTIVE_HEADING = '## Code lookup: CodeGraph index found, but its MCP tools are not active'
+const UNINDEXED_HEADING = '## Code lookup: no CodeGraph index here'
+const ACTIVE_PHRASE = 'The CodeGraph MCP server is active for this session'
+const INACTIVE_PHRASE = 'The CodeGraph MCP server is not active for this session'
 
 /** Guidance for the CodeGraph tools this bundle knows about, in prompt order. */
 const TOOL_ROLES = [
@@ -36,6 +51,7 @@ const TOOL_ROLES = [
   ['codegraph_status', 'for index health'],
 ]
 const TOOL_ROLE_BY_NAME = new Map(TOOL_ROLES)
+const MCP_STATES = new Set(['active', 'inactive', 'unknown'])
 
 /**
  * Nearest directory at or above `dir` that holds a CodeGraph index.
@@ -114,7 +130,7 @@ export function policyText({ dir, root, serverName = 'codegraph', toolNames = nu
 function indexedText(root, serverName, mcp) {
   if (mcp.state === 'inactive') {
     return [
-      '## Code lookup: CodeGraph index found, but its MCP tools are not active',
+      INDEXED_INACTIVE_HEADING,
       '',
       `CodeGraph indexes ${root}, but no mcp__${serverName}__* tools are visible to you in this session, so the CodeGraph MCP server is not active for this agent. Do not call the codegraph tools; look code up with read, grep, glob, and bash instead. If the user asks about CodeGraph, say its MCP tools are inactive in this session.`,
       'Do not try to start or reconfigure the MCP server yourself.',
@@ -123,10 +139,10 @@ function indexedText(root, serverName, mcp) {
 
   const active = mcp.state === 'active'
   const lines = [
-    '## Code lookup: this workspace has a CodeGraph index',
+    INDEXED_HEADING,
     '',
     active
-      ? `CodeGraph indexes ${root}. The CodeGraph MCP server is active for this session (${mcp.tools.length} ${mcp.tools.length === 1 ? 'tool' : 'tools'} visible).`
+      ? `CodeGraph indexes ${root}. ${ACTIVE_PHRASE} (${mcp.tools.length} ${mcp.tools.length === 1 ? 'tool' : 'tools'} visible).`
       : `CodeGraph indexes ${root}.`,
   ]
 
@@ -154,20 +170,154 @@ function toolPickLine(serverName, tools) {
 
 function unindexedText(dir, serverName, mcp) {
   const first = mcp.state === 'active'
-    ? `There is no .codegraph/ index at or above ${dir}, so look code up with the normal tools (read, grep, glob, bash). The CodeGraph MCP server is active for this session, but do not call its tools in this workspace — they only answer for indexed projects.`
+    ? `There is no .codegraph/ index at or above ${dir}, so look code up with the normal tools (read, grep, glob, bash). ${ACTIVE_PHRASE}, but do not call its tools in this workspace — they only answer for indexed projects.`
     : mcp.state === 'inactive'
-      ? `There is no .codegraph/ index at or above ${dir}, so look code up with the normal tools (read, grep, glob, bash). The CodeGraph MCP server is not active for this session (no mcp__${serverName}__* tools are visible), so its tools cannot be called.`
+      ? `There is no .codegraph/ index at or above ${dir}, so look code up with the normal tools (read, grep, glob, bash). ${INACTIVE_PHRASE} (no mcp__${serverName}__* tools are visible), so its tools cannot be called.`
       : `There is no .codegraph/ index at or above ${dir}, so look code up with the normal tools (read, grep, glob, bash) and do not call the codegraph tools in this workspace — they only answer for indexed projects.`
   return [
-    '## Code lookup: no CodeGraph index here',
+    UNINDEXED_HEADING,
     '',
     first,
     "Indexing is the user's decision: mention that 'codegraph init' would enable CodeGraph here, but do not run it yourself.",
   ].join('\n')
 }
 
+function notDetectedStatus() {
+  return {
+    detected: false,
+    mcp: 'unknown',
+    indexed: false,
+    tools: 0,
+    willCall: false,
+  }
+}
+
 /**
- * Register the per-agent policy section.
+ * Read the plugin's own section out of a rendered system prompt.
+ *
+ * This is the Host-to-Client contract for the status pill. A fresh prompt that
+ * contains the section reports an MCP state and an index state; a prompt
+ * without the section reports `detected: false` instead of guessing from
+ * current state.
+ *
+ * @param {string | null | undefined} promptText - rendered system prompt.
+ * @returns {{ detected: boolean, mcp: 'active' | 'inactive' | 'unknown', indexed: boolean, tools: number, willCall: boolean }}
+ */
+export function parsePolicyStatus(promptText) {
+  if (typeof promptText !== 'string' || promptText.length === 0) return notDetectedStatus()
+  const lines = promptText.split('\n')
+  const start = lines.findIndex((line) => line.startsWith('## Code lookup:'))
+  if (start < 0) return notDetectedStatus()
+
+  // The policy section ends at the next top-level markdown heading. Restricting
+  // the phrase search to this section keeps unrelated prompt text from
+  // accidentally producing a status.
+  let end = lines.findIndex((line, index) => index > start && line.startsWith('## '))
+  if (end < 0) end = lines.length
+  const heading = lines[start]
+  const body = lines.slice(start + 1, end).join('\n')
+
+  if (heading === INDEXED_INACTIVE_HEADING) {
+    return { detected: true, mcp: 'inactive', indexed: true, tools: 0, willCall: false }
+  }
+
+  if (heading === UNINDEXED_HEADING) {
+    const mcp = body.includes(ACTIVE_PHRASE)
+      ? 'active'
+      : body.includes(INACTIVE_PHRASE)
+        ? 'inactive'
+        : 'unknown'
+    return { detected: true, mcp, indexed: false, tools: 0, willCall: false }
+  }
+
+  if (heading === INDEXED_HEADING) {
+    const count = body.match(/The CodeGraph MCP server is active for this session \((\d+) tools? visible\)/)
+    return {
+      detected: true,
+      mcp: count ? 'active' : 'unknown',
+      indexed: true,
+      tools: count ? Number(count[1]) : 0,
+      willCall: true,
+    }
+  }
+
+  return notDetectedStatus()
+}
+
+function isPolicyStatus(value) {
+  return value !== null
+    && typeof value === 'object'
+    && typeof value.detected === 'boolean'
+    && MCP_STATES.has(value.mcp)
+    && typeof value.indexed === 'boolean'
+    && Number.isSafeInteger(value.tools)
+    && value.tools >= 0
+    && typeof value.willCall === 'boolean'
+}
+
+/**
+ * The projection registry validates with `parse` only. This bundle has no npm
+ * dependencies, so it exposes the minimal schema shape the registry consumes
+ * instead of importing zod.
+ */
+const policyStatusSchema = {
+  parse(value) {
+    if (!isPolicyStatus(value)) throw new TypeError('invalid CodeGraph status projection')
+    return value
+  },
+}
+
+function samePolicyStatus(left, right) {
+  return left.detected === right.detected
+    && left.mcp === right.mcp
+    && left.indexed === right.indexed
+    && left.tools === right.tools
+    && left.willCall === right.willCall
+}
+
+/** Text from a system/message event, whichever message content shape it uses. */
+function systemMessageText(message) {
+  const content = message?.content
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .map((part) => (typeof part?.text === 'string' ? part.text : ''))
+    .join('\n')
+}
+
+/**
+ * Host-side projection for the Web UI status pill.
+ *
+ * It folds only `system/message` events, so it follows the prompt the model
+ * actually received. Empty system messages are ignored: replacement operations
+ * can empty a later prompt node while an earlier nonempty prompt remains in
+ * effect.
+ */
+const statusProjection = {
+  key: STATUS_PROJECTION_KEY,
+  stateSchema: policyStatusSchema,
+  stateVersion: 1,
+  init: notDetectedStatus,
+  apply(state, event) {
+    if (event?.type !== 'system/message') return state
+    const text = systemMessageText(event.data?.message)
+    if (!text) return state
+    const next = parsePolicyStatus(text)
+    return samePolicyStatus(state, next) ? state : next
+  },
+  wire: {
+    viewSchema: policyStatusSchema,
+    view: (state) => state,
+  },
+}
+
+/**
+ * Register the global policy section and the Host status projection.
+ *
+ * A global section, unlike one registered on each `agent/created` event, also
+ * reaches agents that already exist when this plugin is installed or reloaded.
+ * The section provider still resolves the index and MCP tools for each agent
+ * at every prompt assembly.
  *
  * @param {import('@deepseek-ai/cordis').Context} ctx - plugin context.
  * @param {{ serverName?: string, sectionOrder?: number }} [config] - row config.
@@ -175,41 +325,25 @@ function unindexedText(dir, serverName, mcp) {
 export function apply(ctx, config = {}) {
   const serverName = config.serverName ?? 'codegraph'
   const order = config.sectionOrder ?? 1050
-  const sections = new Map()
 
-  ctx.effect(() => {
-    const offCreated = ctx.on('agent/created', ({ agent }) => {
-      const sessionId = agent.session.id
-      sections.set(
-        sessionId,
-        // Registered on the agent's own context: it follows that agent through
-        // disposal, and it shadows a global section of the same name.
-        agent.ctx.effect(() =>
-          agent.ctx.systemPrompt.section({
-            name: SECTION_NAME,
-            order,
-            interpolate: false,
-            // A provider, so a mid-session directory change is picked up by
-            // the next assembly instead of being frozen at creation.
-            text: () => textFor(ctx, agent, serverName),
-          }),
-        ),
-      )
-    })
+  ctx.effect(() => ctx.systemPrompt.section({
+    name: SECTION_NAME,
+    order,
+    interpolate: false,
+    // A provider, so a mid-session directory change is picked up by the next
+    // assembly instead of being frozen at creation, and a global section, so
+    // an already-running agent receives the policy after plugin reload.
+    text: (assembly) => {
+      const agent = assembly?.agent
+      return agent ? textFor(ctx, agent, serverName) : ''
+    },
+  }))
 
-    const offDisposed = ctx.on('agent/disposed', ({ agent }) => {
-      const dispose = sections.get(agent.session.id)
-      if (!dispose) return
-      sections.delete(agent.session.id)
-      dispose()
-    })
-
-    return () => {
-      offCreated()
-      offDisposed()
-      for (const dispose of sections.values()) dispose()
-      sections.clear()
-    }
+  // Optional: profiles without the projection service still get the prompt
+  // policy. The registration rides the injected context and disappears with
+  // the plugin.
+  ctx.inject(['sessionProjections'], (projectionCtx) => {
+    projectionCtx.sessionProjections.register(statusProjection)
   })
 }
 

@@ -1,17 +1,28 @@
 #!/usr/bin/env node
 /**
- * Offline checks: the policy decides correctly from a directory alone, and the
- * bundle manifest, locales, patch, and icon are well formed. No Harness, no
- * CodeGraph binary, no profile state — run with `node test/check.mjs`.
+ * Offline checks: the policy decides correctly from a directory alone, the
+ * prompt and projection parser agree, the client status mapping is wired, and
+ * the bundle manifest, locales, patch, and icon are well formed. No Harness,
+ * no CodeGraph binary, no profile state — run with `node test/check.mjs`.
  */
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { apply, codegraphStatus, findIndexRoot, inject, mcpStatus, policyText } from '../index.js'
+import { runInNewContext } from 'node:vm'
+import {
+  apply,
+  codegraphStatus,
+  findIndexRoot,
+  inject,
+  mcpStatus,
+  parsePolicyStatus,
+  policyText,
+} from '../index.js'
 
 const packageDir = dirname(dirname(fileURLToPath(import.meta.url)))
+const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'))
 const checks = []
 const check = (label, run) => {
   run()
@@ -154,68 +165,233 @@ try {
     assert.equal(codegraphStatus({ dir: indexed }).willCallCodegraph, true)
   })
 
-  check('apply reads each agent-visible tool list at assembly time', () => {
-    const handlers = new Map()
+  check('the prompt parser round-trips every policy branch', () => {
+    const indexedActive = policyText({
+      dir: nested,
+      root: indexed,
+      toolNames: ['mcp__codegraph__codegraph_status', 'mcp__codegraph__codegraph_explore'],
+    })
+    assert.deepEqual(parsePolicyStatus(indexedActive), {
+      detected: true,
+      mcp: 'active',
+      indexed: true,
+      tools: 2,
+      willCall: true,
+    })
+
+    assert.deepEqual(parsePolicyStatus(policyText({ dir: nested, root: indexed, toolNames: [] })), {
+      detected: true,
+      mcp: 'inactive',
+      indexed: true,
+      tools: 0,
+      willCall: false,
+    })
+
+    assert.deepEqual(parsePolicyStatus(policyText({ dir: nested, root: indexed })), {
+      detected: true,
+      mcp: 'unknown',
+      indexed: true,
+      tools: 0,
+      willCall: true,
+    })
+
+    assert.deepEqual(
+      parsePolicyStatus(policyText({
+        dir: plain,
+        root: null,
+        toolNames: ['mcp__codegraph__codegraph_explore'],
+      })),
+      { detected: true, mcp: 'active', indexed: false, tools: 0, willCall: false },
+    )
+    assert.deepEqual(parsePolicyStatus(policyText({ dir: plain, root: null, toolNames: [] })), {
+      detected: true,
+      mcp: 'inactive',
+      indexed: false,
+      tools: 0,
+      willCall: false,
+    })
+    assert.deepEqual(parsePolicyStatus(policyText({ dir: plain, root: null })), {
+      detected: true,
+      mcp: 'unknown',
+      indexed: false,
+      tools: 0,
+      willCall: false,
+    })
+  })
+
+  check('the prompt parser ignores prompts without the policy section', () => {
+    const notDetected = { detected: false, mcp: 'unknown', indexed: false, tools: 0, willCall: false }
+    assert.deepEqual(parsePolicyStatus(''), notDetected)
+    assert.deepEqual(parsePolicyStatus(null), notDetected)
+    assert.deepEqual(parsePolicyStatus('## Other\n\nThe CodeGraph MCP server is active for this session.'), notDetected)
+  })
+
+  check('apply registers one global section and the Host status projection', () => {
     const effects = []
     let section
+    let projection
     const fakeTools = { schemas: (agent) => agent.visibleTools.map((name) => ({ name })) }
     const ctx = {
       effect(fn) {
-        effects.push(fn())
-        return () => {}
-      },
-      on(name, handler) {
-        handlers.set(name, handler)
-        return () => {}
+        const cleanup = fn()
+        if (typeof cleanup === 'function') effects.push(cleanup)
+        return cleanup
       },
       get(name) {
         return name === 'tools' ? fakeTools : undefined
       },
+      systemPrompt: {
+        section(entry) {
+          section = entry
+          return () => {}
+        },
+      },
+      inject(names, callback) {
+        assert.deepEqual(names, ['sessionProjections'])
+        callback({
+          sessionProjections: {
+            register(definition) {
+              projection = definition
+              return () => {}
+            },
+          },
+        })
+      },
     }
 
     apply(ctx, { serverName: 'codegraph' })
+    assert.ok(section)
+    assert.equal(section.name, 'codegraph:code-lookup-policy')
+    assert.equal(section.interpolate, false)
+    assert.equal(typeof section.text, 'function')
+    assert.ok(projection)
+    assert.equal(projection.key, 'codegraphStatus')
+    assert.equal(projection.stateVersion, 1)
+
     const agent = {
       session: { id: 'test-agent', header: { cwd: indexed } },
-      ctx: {
-        effect(fn) {
-          effects.push(fn())
-          return () => {}
-        },
-        systemPrompt: {
-          section(entry) {
-            section = entry
-            return () => {}
-          },
-        },
-      },
       visibleTools: ['read', 'mcp__codegraph__codegraph_explore'],
     }
+    assert.match(section.text({ agent }), /CodeGraph MCP server is active for this session/)
+    assert.equal(section.text({}), '')
 
-    handlers.get('agent/created')({ agent })
-    assert.ok(section)
-    assert.match(section.text(), /CodeGraph MCP server is active for this session/)
     agent.visibleTools = ['read']
-    assert.match(section.text(), /CodeGraph index found, but its MCP tools are not active/)
+    assert.match(section.text({ agent }), /CodeGraph index found, but its MCP tools are not active/)
 
-    handlers.get('agent/disposed')({ agent })
-    for (const cleanup of effects) if (typeof cleanup === 'function') cleanup()
+    agent.session.header.cwd = plain
+    assert.match(section.text({ agent }), /no CodeGraph index here/)
+    assert.match(section.text({ agent }), /CodeGraph MCP server is not active for this session/)
+
+    for (const cleanup of effects) cleanup()
+  })
+
+  check('the status projection follows the latest rendered prompt', () => {
+    // Capture the definition through apply so this exercises the same wiring
+    // the Host uses, not a separately exported copy.
+    let projection
+    const ctx = {
+      effect(fn) {
+        return fn()
+      },
+      get() {
+        return undefined
+      },
+      systemPrompt: {
+        section() {
+          return () => {}
+        },
+      },
+      inject(_names, callback) {
+        callback({
+          sessionProjections: {
+            register(definition) {
+              projection = definition
+              return () => {}
+            },
+          },
+        })
+      },
+    }
+    apply(ctx)
+    assert.ok(projection)
+
+    const agent = {
+      session: { id: 'test-agent', header: { cwd: indexed } },
+      visibleTools: ['mcp__codegraph__codegraph_explore', 'mcp__codegraph__codegraph_node'],
+    }
+    const initial = projection.init()
+    assert.deepEqual(initial, { detected: false, mcp: 'unknown', indexed: false, tools: 0, willCall: false })
+    assert.equal(projection.wire.viewSchema.parse(initial), initial)
+    assert.throws(() => projection.stateSchema.parse({ detected: 'yes' }), /invalid CodeGraph status projection/)
+
+    const ignored = projection.apply(initial, { type: 'user/message' })
+    assert.equal(ignored, initial)
+
+    const activeText = policyText({
+      dir: indexed,
+      root: indexed,
+      toolNames: agent.visibleTools,
+    })
+    const active = projection.apply(initial, {
+      type: 'system/message',
+      data: { message: { content: [{ type: 'text', text: activeText }] } },
+    })
+    assert.deepEqual(active, {
+      detected: true,
+      mcp: 'active',
+      indexed: true,
+      tools: 2,
+      willCall: true,
+    })
+    assert.equal(projection.wire.view(active), active)
+
+    assert.equal(projection.apply(active, {
+      type: 'system/message',
+      data: { message: { content: [{ type: 'text', text: activeText }] } },
+    }), active)
+
+    assert.equal(projection.apply(active, {
+      type: 'system/message',
+      data: { message: { content: [] } },
+    }), active)
+
+    const inactiveText = policyText({ dir: indexed, root: indexed, toolNames: [] })
+    const inactive = projection.apply(active, {
+      type: 'system/message',
+      data: { message: { content: inactiveText } },
+    })
+    assert.deepEqual(inactive, {
+      detected: true,
+      mcp: 'inactive',
+      indexed: true,
+      tools: 0,
+      willCall: false,
+    })
   })
 } finally {
   rmSync(scratch, { recursive: true, force: true })
 }
 
-const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'))
-
 check('the manifest declares this bundle and its runtime files', () => {
   assert.equal(manifest.dsh.bundle.patch, './cordis.patch.yml')
-  for (const file of ['index.js', 'cordis.patch.yml', 'locale/en.json', 'locale/zh.json', 'icon.svg', 'README.md', 'LICENSE']) {
+  for (const file of ['index.js', 'client.js', 'cordis.patch.yml', 'locale/en.json', 'locale/zh.json', 'icon.svg', 'README.md', 'LICENSE']) {
     assert.ok(existsSync(join(packageDir, file)), `missing ${file}`)
   }
-  for (const pattern of ['index.js', 'cordis.patch.yml', 'locale/*.json', 'icon.svg', 'README.md', 'LICENSE']) {
+  for (const pattern of ['index.js', 'client.js', 'cordis.patch.yml', 'locale/*.json', 'icon.svg', 'README.md', 'LICENSE']) {
     assert.ok(manifest.files.includes(pattern), `files is missing ${pattern}`)
   }
   assert.equal(manifest.exports['./icon'], './icon.svg')
   assert.equal(manifest.exports['.'], './index.js')
+})
+
+check('the manifest declares a Web client that waits for its UI and locale peers', () => {
+  assert.equal(manifest.exports['./client'], './client.js')
+  const client = manifest.dsh.client
+  assert.ok(client, 'dsh.client is missing')
+  assert.equal(client.platform, 'web')
+  assert.equal(client.immediately, true)
+  assert.ok(client.inject.includes('@deepseek-ai/dsh-client-locale'))
+  assert.ok(client.inject.includes('@deepseek-ai/dsh-client-ui-conversation'))
 })
 
 check('the patch inserts both rows under names the manifest owns', () => {
@@ -235,6 +411,110 @@ check('both locales describe the plugin and its MCP status detection', () => {
     assert.ok(meta.title && meta.description, `${locale} locale lacks meta text`)
     assert.match(meta.description, /MCP/)
   }
+})
+
+check('the client factory registers the composer pill and maps every status', () => {
+  const source = readFileSync(join(packageDir, 'client.js'), 'utf8')
+  let loaded
+  const fakeReact = {
+    createElement(type, props, ...children) {
+      return { type, props: props ?? {}, children }
+    },
+  }
+  runInNewContext(source, {
+    window: {
+      __ModuleLoader__: {
+        load(definition) {
+          loaded = definition
+        },
+      },
+    },
+  })
+  assert.ok(loaded)
+  assert.equal(loaded.id, manifest.name)
+  const client = loaded.factory((name) => {
+    assert.equal(name, 'react')
+    return fakeReact
+  })
+  assert.deepEqual([...client.inject], ['slots', 'locale'])
+
+  let dictionaries
+  let registration
+  let injectedSlot
+  const ctx = {
+    effect(fn) {
+      return fn()
+    },
+    locale: {
+      register(namespace, values) {
+        assert.equal(namespace, 'codegraph')
+        dictionaries = values
+        return () => {}
+      },
+    },
+    slots: {
+      inject(name, callback) {
+        injectedSlot = name
+        callback()
+      },
+      register(options, component) {
+        registration = { options, component }
+        return () => {}
+      },
+    },
+  }
+  client.apply(ctx)
+  assert.equal(injectedSlot, 'conversation.composer.dock')
+  assert.equal(registration.options.name, 'conversation.composer.dock')
+  assert.equal(registration.options.id, 'codegraph-mcp-status')
+  assert.equal(registration.options.locale, 'codegraph')
+  assert.ok(dictionaries.en['status.notDetected'])
+  assert.ok(dictionaries.zh['status.notDetected'])
+  assert.deepEqual(Object.keys(dictionaries.en).sort(), Object.keys(dictionaries.zh).sort())
+
+  const translate = (locale) => (key, params = {}) =>
+    String(dictionaries[locale][key] ?? key).replace(/\{(\w+)\}/g, (_, name) => String(params[name] ?? `{${name}}`))
+
+  const textOf = (node) => {
+    if (typeof node === 'string') return node
+    if (!node) return ''
+    return (node.children ?? []).map(textOf).join('')
+  }
+
+  const render = (status, locale = 'en') => registration.component({
+    useProjection: (key) => {
+      assert.equal(key, 'codegraphStatus')
+      return status
+    },
+    t: translate(locale),
+  })
+
+  const active = render({ detected: true, mcp: 'active', indexed: true, tools: 2, willCall: true })
+  assert.equal(active.props['data-codegraph-status'], 'active.willCall')
+  assert.match(active.props.title, /2 visible CodeGraph MCP tools/)
+  assert.equal(textOf(active), 'CodeGraph MCP active · will call')
+
+  assert.equal(
+    textOf(render({ detected: true, mcp: 'active', indexed: false, tools: 0, willCall: false })),
+    "CodeGraph MCP active · won't call",
+  )
+  assert.equal(
+    textOf(render({ detected: true, mcp: 'inactive', indexed: true, tools: 0, willCall: false })),
+    "CodeGraph MCP inactive · won't call",
+  )
+  assert.equal(
+    textOf(render({ detected: true, mcp: 'unknown', indexed: true, tools: 0, willCall: true })),
+    'CodeGraph MCP unknown · may call',
+  )
+  assert.equal(
+    textOf(render({ detected: true, mcp: 'unknown', indexed: false, tools: 0, willCall: false })),
+    "CodeGraph MCP unknown · won't call",
+  )
+  assert.equal(textOf(render(undefined)), 'CodeGraph MCP not checked')
+  assert.equal(
+    textOf(render({ detected: true, mcp: 'active', indexed: true, tools: 1, willCall: true }, 'zh')),
+    'CodeGraph MCP 已激活 · 会调用',
+  )
 })
 
 check('the icon is a readable SVG within the size limit', () => {
