@@ -13,10 +13,14 @@
  * harness' public evidence of the connection. Without that evidence the
  * prompt no longer promises tools the model cannot call.
  *
- * The same rendered system prompt is folded into a session projection, and
- * the Web UI renders that projection as a compact status pill. The projection
- * is Host-computed: the browser never needs filesystem or tool-registry
- * access to answer "is CodeGraph active, and will the next request use it?".
+ * The Web UI needs two different facts. The live Host status answers "is the
+ * CodeGraph MCP server connected, and can this agent use it right now?" from
+ * the tool registries, the session's last request header, and its working
+ * directory. The `codegraphStatus` session projection separately records
+ * whether the latest rendered system prompt actually carried the policy. Modes
+ * such as Minimal and liangshen filter prompt sections, so the live status can
+ * be active while the policy was never shown; the pill reports both instead of
+ * treating prompt absence as proof that the server is off.
  *
  * @module dsh-plugin-codegraph-index
  */
@@ -30,9 +34,13 @@ const SECTION_NAME = 'codegraph:code-lookup-policy'
 const STATUS_PROJECTION_KEY = 'codegraphStatus'
 const INDEX_DB = join('.codegraph', 'codegraph.db')
 
-// The prompt text and its parser share these strings. The Web UI derives its
-// state from the latest rendered system prompt rather than from the current
-// file system, so an old prompt can never be presented as a new live probe.
+/** Authenticated exact route used by the Web client for live Host status. */
+export const LIVE_STATUS_PATH = '/api/codegraph.status'
+const LIVE_STATUS_VERSION = 1
+
+// The prompt text and its parser share these strings. The projection records
+// only what the latest rendered system prompt carried; it is policy evidence,
+// not a live probe.
 const INDEXED_HEADING = '## Code lookup: this workspace has a CodeGraph index'
 const INDEXED_INACTIVE_HEADING = '## Code lookup: CodeGraph index found, but its MCP tools are not active'
 const UNINDEXED_HEADING = '## Code lookup: no CodeGraph index here'
@@ -117,6 +125,107 @@ export function codegraphStatus({ dir, toolNames = null, serverName = 'codegraph
 }
 
 /**
+ * Direct Host view of one live session.
+ *
+ * Unlike `codegraphStatus`, which classifies an explicit tool list for the
+ * prompt policy, this reads the Harness services at request time: the global
+ * registry (evidence that the MCP server connected), the current agent's
+ * scoped registry (whether this agent can use it), the last request header
+ * (what was actually on the wire), and the session's effective directory.
+ *
+ * `state` is `active` when the agent can see CodeGraph tools, `registered`
+ * when the server has registered tools that this agent cannot see (for
+ * example because a mode pages or restricts them), `inactive` when no tools
+ * are registered, and `unknown` when the registry could not be read.
+ *
+ * @param {import('@deepseek-ai/cordis').Context} ctx - plugin context.
+ * @param {string} sessionId - shared agent/session id.
+ * @param {string} [serverName] - MCP serverName; its tools are named `mcp__<serverName>__<rawName>`.
+ * @returns {null | {
+ *   version: number,
+ *   sessionId: string,
+ *   agent: boolean,
+ *   mcp: {
+ *     serverName: string,
+ *     state: 'active' | 'registered' | 'inactive' | 'unknown',
+ *     registered: boolean | null,
+ *     visible: boolean | null,
+ *     wire: boolean | null,
+ *     tools: number | null,
+ *     registeredTools: number | null,
+ *   },
+ *   indexed: boolean,
+ * }} null when no live session exists for the id.
+ */
+export function codegraphLiveStatus(ctx, sessionId, serverName = 'codegraph') {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return null
+
+  let agent
+  let session
+  try {
+    agent = ctx.get('agents')?.get?.(sessionId)
+  } catch {
+    agent = undefined
+  }
+  try {
+    session = agent?.session ?? ctx.get('sessions')?.get?.(sessionId)
+  } catch {
+    session = agent?.session
+  }
+  if (!session) return null
+
+  const registeredNames = registeredToolNames(ctx)
+  const visibleNames = agent ? visibleToolNames(ctx, agent) : null
+  const wireNames = wireToolNames(session)
+  const registeredMcp = mcpStatus(registeredNames, serverName)
+  const visibleMcp = mcpStatus(visibleNames, serverName)
+  const wireMcp = mcpStatus(wireNames, serverName)
+
+  const registered = registeredNames === null ? null : registeredMcp.state === 'active'
+  const visible = visibleNames === null ? null : visibleMcp.state === 'active'
+  const wire = wireNames === null ? null : wireMcp.state === 'active'
+
+  const state = visible === true
+    ? 'active'
+    : registered === true
+      ? 'registered'
+      : registered === false
+        ? 'inactive'
+        : 'unknown'
+
+  let dir
+  try {
+    dir = directoryForSession(ctx, session)
+  } catch {
+    dir = session.header?.cwd ?? null
+  }
+  let indexRoot = null
+  if (typeof dir === 'string' && dir) {
+    try {
+      indexRoot = findIndexRoot(dir)
+    } catch {
+      indexRoot = null
+    }
+  }
+
+  return {
+    version: LIVE_STATUS_VERSION,
+    sessionId,
+    agent: Boolean(agent),
+    mcp: {
+      serverName,
+      state,
+      registered,
+      visible,
+      wire,
+      tools: visible === null ? null : visibleMcp.tools.length,
+      registeredTools: registered === null ? null : registeredMcp.tools.length,
+    },
+    indexed: indexRoot !== null,
+  }
+}
+
+/**
  * The policy text for one workspace.
  *
  * @param {{ dir: string, root: string | null, serverName?: string, toolNames?: readonly string[] | null }} input
@@ -182,8 +291,20 @@ function unindexedText(dir, serverName, mcp) {
   ].join('\n')
 }
 
-function notDetectedStatus() {
+function notCheckedStatus() {
   return {
+    checked: false,
+    detected: false,
+    mcp: 'unknown',
+    indexed: false,
+    tools: 0,
+    willCall: false,
+  }
+}
+
+function policyOmittedStatus() {
+  return {
+    checked: true,
     detected: false,
     mcp: 'unknown',
     indexed: false,
@@ -195,19 +316,20 @@ function notDetectedStatus() {
 /**
  * Read the plugin's own section out of a rendered system prompt.
  *
- * This is the Host-to-Client contract for the status pill. A fresh prompt that
- * contains the section reports an MCP state and an index state; a prompt
- * without the section reports `detected: false` instead of guessing from
- * current state.
+ * This projection is the prompt-policy contract for the status pill. A fresh
+ * prompt that contains the section reports an MCP state and an index state; a
+ * prompt without the section reports `checked: true, detected: false` so a
+ * filtering mode is distinguishable from "no system prompt checked yet".
+ * Current MCP and index status come from the separate live Host route.
  *
  * @param {string | null | undefined} promptText - rendered system prompt.
- * @returns {{ detected: boolean, mcp: 'active' | 'inactive' | 'unknown', indexed: boolean, tools: number, willCall: boolean }}
+ * @returns {{ checked: boolean, detected: boolean, mcp: 'active' | 'inactive' | 'unknown', indexed: boolean, tools: number, willCall: boolean }}
  */
 export function parsePolicyStatus(promptText) {
-  if (typeof promptText !== 'string' || promptText.length === 0) return notDetectedStatus()
+  if (typeof promptText !== 'string' || promptText.length === 0) return notCheckedStatus()
   const lines = promptText.split('\n')
   const start = lines.findIndex((line) => line.startsWith('## Code lookup:'))
-  if (start < 0) return notDetectedStatus()
+  if (start < 0) return policyOmittedStatus()
 
   // The policy section ends at the next top-level markdown heading. Restricting
   // the phrase search to this section keeps unrelated prompt text from
@@ -218,7 +340,7 @@ export function parsePolicyStatus(promptText) {
   const body = lines.slice(start + 1, end).join('\n')
 
   if (heading === INDEXED_INACTIVE_HEADING) {
-    return { detected: true, mcp: 'inactive', indexed: true, tools: 0, willCall: false }
+    return { checked: true, detected: true, mcp: 'inactive', indexed: true, tools: 0, willCall: false }
   }
 
   if (heading === UNINDEXED_HEADING) {
@@ -227,12 +349,13 @@ export function parsePolicyStatus(promptText) {
       : body.includes(INACTIVE_PHRASE)
         ? 'inactive'
         : 'unknown'
-    return { detected: true, mcp, indexed: false, tools: 0, willCall: false }
+    return { checked: true, detected: true, mcp, indexed: false, tools: 0, willCall: false }
   }
 
   if (heading === INDEXED_HEADING) {
     const count = body.match(/The CodeGraph MCP server is active for this session \((\d+) tools? visible\)/)
     return {
+      checked: true,
       detected: true,
       mcp: count ? 'active' : 'unknown',
       indexed: true,
@@ -241,12 +364,13 @@ export function parsePolicyStatus(promptText) {
     }
   }
 
-  return notDetectedStatus()
+  return policyOmittedStatus()
 }
 
 function isPolicyStatus(value) {
   return value !== null
     && typeof value === 'object'
+    && typeof value.checked === 'boolean'
     && typeof value.detected === 'boolean'
     && MCP_STATES.has(value.mcp)
     && typeof value.indexed === 'boolean'
@@ -268,7 +392,8 @@ const policyStatusSchema = {
 }
 
 function samePolicyStatus(left, right) {
-  return left.detected === right.detected
+  return left.checked === right.checked
+    && left.detected === right.detected
     && left.mcp === right.mcp
     && left.indexed === right.indexed
     && left.tools === right.tools
@@ -286,18 +411,19 @@ function systemMessageText(message) {
 }
 
 /**
- * Host-side projection for the Web UI status pill.
+ * Host-side prompt-policy projection for the Web UI status pill.
  *
  * It folds only `system/message` events, so it follows the prompt the model
  * actually received. Empty system messages are ignored: replacement operations
  * can empty a later prompt node while an earlier nonempty prompt remains in
- * effect.
+ * effect. Live MCP and index detection is served separately; this unit only
+ * records what the latest prompt itself carried.
  */
 const statusProjection = {
   key: STATUS_PROJECTION_KEY,
   stateSchema: policyStatusSchema,
-  stateVersion: 1,
-  init: notDetectedStatus,
+  stateVersion: 2,
+  init: notCheckedStatus,
   apply(state, event) {
     if (event?.type !== 'system/message') return state
     const text = systemMessageText(event.data?.message)
@@ -312,12 +438,14 @@ const statusProjection = {
 }
 
 /**
- * Register the global policy section and the Host status projection.
+ * Register the global policy section, the prompt-policy projection, and the
+ * authenticated live-status route.
  *
  * A global section, unlike one registered on each `agent/created` event, also
  * reaches agents that already exist when this plugin is installed or reloaded.
  * The section provider still resolves the index and MCP tools for each agent
- * at every prompt assembly.
+ * at every prompt assembly. The route is optional so CLI profiles without a
+ * connection service still get the prompt policy.
  *
  * @param {import('@deepseek-ai/cordis').Context} ctx - plugin context.
  * @param {{ serverName?: string, sectionOrder?: number }} [config] - row config.
@@ -345,6 +473,38 @@ export function apply(ctx, config = {}) {
   ctx.inject(['sessionProjections'], (projectionCtx) => {
     projectionCtx.sessionProjections.register(statusProjection)
   })
+
+  ctx.inject(['connection'], (connectionCtx) => {
+    connectionCtx.effect(() => connectionCtx.connection.fetch.register({
+      path: LIVE_STATUS_PATH,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: (request) => liveStatusResponse(ctx, request, serverName),
+    }), 'codegraph: live status route')
+  })
+}
+
+async function liveStatusResponse(ctx, request, serverName) {
+  try {
+    const sessionId = new URL(request.url).searchParams.get('sessionId')
+    if (!sessionId) {
+      return jsonResponse({ version: LIVE_STATUS_VERSION, error: 'missing-session-id' }, 400)
+    }
+    const status = codegraphLiveStatus(ctx, sessionId, serverName)
+    if (!status) {
+      return jsonResponse({ version: LIVE_STATUS_VERSION, error: 'session-not-live' }, 404)
+    }
+    return jsonResponse(status, 200)
+  } catch {
+    return jsonResponse({ version: LIVE_STATUS_VERSION, error: 'status-unavailable' }, 500)
+  }
+}
+
+function jsonResponse(value, status) {
+  return Response.json(value, {
+    status,
+    headers: { 'cache-control': 'no-store' },
+  })
 }
 
 function textFor(ctx, agent, serverName) {
@@ -369,10 +529,28 @@ function textFor(ctx, agent, serverName) {
  * @returns {string[] | null} visible tool names, or null when the check is unavailable.
  */
 function visibleToolNames(ctx, agent) {
+  return toolNamesFrom(ctx, agent)
+}
+
+/**
+ * Tool names registered globally, without an agent scope.
+ *
+ * This includes MCP tools that a mode may later page or restrict out of one
+ * agent's view, which is what separates "registered" from "visible" in the
+ * live status.
+ *
+ * @param {import('@deepseek-ai/cordis').Context} ctx - plugin context.
+ * @returns {string[] | null} registered tool names, or null when the registry is unavailable.
+ */
+function registeredToolNames(ctx) {
+  return toolNamesFrom(ctx)
+}
+
+function toolNamesFrom(ctx, ...scope) {
   try {
     const tools = ctx.get('tools')
     if (!tools || typeof tools.schemas !== 'function') return null
-    const schemas = tools.schemas(agent)
+    const schemas = tools.schemas(...scope)
     if (!Array.isArray(schemas)) return null
     return schemas
       .map((schema) => schema?.name)
@@ -382,13 +560,43 @@ function visibleToolNames(ctx, agent) {
   }
 }
 
+/**
+ * Tool names that the most recent request header put on the wire.
+ *
+ * Null means no request header exists (or the read failed); an empty array
+ * means the request carried tools but none of the MCP server's tools. Under
+ * PTC the wire may carry only `run_code` while the agent can still reach the
+ * tools through the SDK, so this is informational rather than a capability
+ * decision.
+ *
+ * @param {{ requestHeader?: () => unknown } | null | undefined} session
+ * @returns {string[] | null} wire tool names, or null when no header is available.
+ */
+function wireToolNames(session) {
+  try {
+    if (!session || typeof session.requestHeader !== 'function') return null
+    const header = session.requestHeader()
+    if (!header || typeof header !== 'object') return null
+    if (!Array.isArray(header.tools)) return []
+    return header.tools
+      .map((schema) => schema?.name)
+      .filter((name) => typeof name === 'string')
+  } catch {
+    return null
+  }
+}
+
 /** The agent's effective directory, falling back when the service is absent. */
 function currentDirectory(ctx, agent) {
+  return directoryForSession(ctx, agent.session)
+}
+
+function directoryForSession(ctx, session) {
   try {
-    const current = ctx.get('workingDirectory')?.get(agent.session)
+    const current = ctx.get('workingDirectory')?.get(session)
     if (typeof current === 'string' && current) return current
   } catch {
     // An invalid stored directory falls through to the original project.
   }
-  return agent.session.header?.cwd ?? process.cwd()
+  return session?.header?.cwd ?? process.cwd()
 }

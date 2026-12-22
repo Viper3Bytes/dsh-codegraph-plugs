@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-codegraph-index",
-  "version": "0.2.0",
-  "description": "Prefer a workspace's CodeGraph index for code lookup, detect whether the CodeGraph MCP server is active per agent, show that status in the Web UI, and fall back to the built-in file tools when there is no index or no active MCP tools.",
+  "version": "0.2.1",
+  "description": "Prefer a workspace's CodeGraph index for code lookup, detect whether the CodeGraph MCP server is active per agent, report live MCP and prompt-policy status in the Web UI, and fall back to the built-in file tools when there is no index or no active MCP tools.",
   "type": "module",
   "license": "MIT",
   "publishConfig": {

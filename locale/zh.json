@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "CodeGraph 索引优先",
-    "description": "按 agent 检测 CodeGraph 索引与 CodeGraph MCP 状态：索引和 MCP 都可用时优先用 codegraph_explore，无索引或 MCP 未激活时回退到 read/grep/glob，并在 Web 界面显示当前状态。"
+    "description": "按 agent 检测 CodeGraph 索引与 CodeGraph MCP 的实时状态：索引和 MCP 都可用时优先用 codegraph_explore，无索引或 MCP 不可用时回退到 read/grep/glob，并在 Web 界面同时显示实时 MCP 状态与当前提示词是否带有策略。"
   }
 }
