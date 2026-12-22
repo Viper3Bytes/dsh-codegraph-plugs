@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "CodeGraph Index Preference",
-    "description": "Prefers a workspace's CodeGraph index for code lookup, and falls back to read/grep/glob when the working directory has no index."
+    "description": "Detect the CodeGraph index and CodeGraph MCP status per agent: prefer CodeGraph when the index and MCP tools are available, fall back to read/grep/glob otherwise, and show the current status in the Web UI."
   }
 }

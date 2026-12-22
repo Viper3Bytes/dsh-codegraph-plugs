@@ -23,8 +23,8 @@ From `dshmarket`'s README (the market app, not the catalog):
 ## Preflight
 
 ```bash
-node test/check.mjs        # policy branches + manifest + patch + locales + icon
-npm pack --dry-run         # tarball contents must stay at the 8 runtime files
+node test/check.mjs        # policy branches + prompt parser + client mapping + manifest + patch + locales + icon
+npm pack --dry-run         # tarball contents must stay at the 9 runtime files, including client.js
 npm view dsh-plugin-codegraph-index version   # 404 = the name is still free
 ```
 
@@ -70,7 +70,7 @@ the shape of the entries already there (name link, one-line description, npm
 link). Draft:
 
 ```markdown
-- **[dsh-plugin-codegraph-index](https://github.com/Viper3Bytes/dsh-codegraph-plugs)** — Prefers a workspace's CodeGraph index for code lookup (`codegraph_explore` plus the per-symbol tools) and falls back to read/grep/glob when the directory has no index. — `npm i dsh-plugin-codegraph-index`
+- **[dsh-plugin-codegraph-index](https://github.com/Viper3Bytes/dsh-codegraph-plugs)** — Prefers a workspace's CodeGraph index for code lookup (`codegraph_explore` plus the per-symbol tools), falls back to read/grep/glob when the directory has no index, and shows the CodeGraph MCP status in the session's composer dock. — `npm i dsh-plugin-codegraph-index`
 ```
 
 ## Optional: a self-hosted index source
