@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "CodeGraph 索引优先",
-    "description": "检测工作目录的 CodeGraph 索引：有索引时优先用 codegraph_explore 查代码，无索引时回退到 read/grep/glob。"
+    "description": "按工作区检测 CodeGraph 索引与 CodeGraph MCP 是否激活：索引和 MCP 都可用时优先用 codegraph_explore 查代码；无索引或 MCP 未激活时回退到 read/grep/glob，并明确告知 agent。"
   }
 }

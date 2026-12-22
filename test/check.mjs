@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { apply, findIndexRoot, inject, policyText } from '../index.js'
+import { apply, codegraphStatus, findIndexRoot, inject, mcpStatus, policyText } from '../index.js'
 
 const packageDir = dirname(dirname(fileURLToPath(import.meta.url)))
 const checks = []
@@ -71,6 +71,135 @@ try {
     assert.match(text, /do not call the codegraph tools/)
     assert.match(text, /codegraph init/)
   })
+
+  check('MCP tools are detected from the agent-visible tool names', () => {
+    assert.deepEqual(
+      mcpStatus(['read', 'mcp__codegraph__codegraph_status', 'mcp__codegraph__codegraph_explore'], 'codegraph'),
+      { state: 'active', tools: ['codegraph_explore', 'codegraph_status'] },
+    )
+    assert.deepEqual(mcpStatus(['read', 'mcp__other__codegraph_explore'], 'codegraph'), { state: 'inactive', tools: [] })
+    assert.deepEqual(mcpStatus(['mcp__cg__codegraph_explore'], 'cg'), { state: 'active', tools: ['codegraph_explore'] })
+    assert.deepEqual(mcpStatus([]), { state: 'inactive', tools: [] })
+    assert.deepEqual(mcpStatus(null), { state: 'unknown', tools: [] })
+    assert.deepEqual(mcpStatus(undefined), { state: 'unknown', tools: [] })
+  })
+
+  check('an active MCP server is reported with only the tools it exposes', () => {
+    const text = policyText({
+      dir: nested,
+      root: indexed,
+      toolNames: ['read', 'mcp__codegraph__codegraph_explore', 'mcp__codegraph__codegraph_node'],
+    })
+    assert.match(text, /CodeGraph MCP server is active for this session \(2 tools visible\)/)
+    assert.ok(text.includes("Tool pick (all prefixed mcp__codegraph__): codegraph_explore for almost everything; codegraph_node for one symbol's source and its callers."))
+    assert.ok(!text.includes('codegraph_status'))
+    assert.match(text, /call mcp__codegraph__codegraph_explore FIRST/)
+  })
+
+  check('an active MCP server without explore changes the instruction', () => {
+    const text = policyText({
+      dir: indexed,
+      root: indexed,
+      toolNames: ['mcp__codegraph__codegraph_status'],
+    })
+    assert.match(text, /CodeGraph MCP server is active for this session \(1 tool visible\)/)
+    assert.match(text, /codegraph_explore is not visible to you in this session/)
+    assert.ok(text.includes('Tool pick (all prefixed mcp__codegraph__): codegraph_status for index health.'))
+    assert.ok(!text.includes('call mcp__codegraph__codegraph_explore FIRST'))
+  })
+
+  check('indexed workspaces with no visible MCP tools fall back explicitly', () => {
+    const text = policyText({ dir: nested, root: indexed, toolNames: ['read', 'grep'] })
+    assert.match(text, /CodeGraph index found, but its MCP tools are not active/)
+    assert.match(text, /not active for this agent/)
+    assert.match(text, /look code up with read, grep, glob, and bash/)
+    assert.ok(!text.includes('call mcp__codegraph__codegraph_explore FIRST'))
+    assert.ok(text.includes('Do not try to start or reconfigure the MCP server yourself.'))
+  })
+
+  check('unknown tool visibility keeps the legacy fallback instruction', () => {
+    const text = policyText({ dir: nested, root: indexed })
+    assert.match(text, /Code lookup: this workspace has a CodeGraph index/)
+    assert.match(text, /If the codegraph tools are missing from your tool list/)
+  })
+
+  check('unindexed workspaces never steer to CodeGraph, active MCP or not', () => {
+    const active = policyText({ dir: plain, root: null, toolNames: ['mcp__codegraph__codegraph_explore'] })
+    assert.match(active, /CodeGraph MCP server is active for this session, but do not call its tools/)
+    assert.match(active, /codegraph init/)
+
+    const inactive = policyText({ dir: plain, root: null, toolNames: [] })
+    assert.match(inactive, /CodeGraph MCP server is not active for this session/)
+    assert.match(inactive, /so its tools cannot be called/)
+  })
+
+  check('codegraphStatus reports the index, MCP state, and policy decision', () => {
+    const active = codegraphStatus({ dir: nested, toolNames: ['mcp__codegraph__codegraph_explore'] })
+    assert.equal(active.indexRoot, indexed)
+    assert.deepEqual(active.mcp, {
+      serverName: 'codegraph',
+      state: 'active',
+      tools: ['codegraph_explore'],
+    })
+    assert.equal(active.willCallCodegraph, true)
+
+    const inactive = codegraphStatus({ dir: indexed, toolNames: ['read'] })
+    assert.equal(inactive.indexRoot, indexed)
+    assert.equal(inactive.willCallCodegraph, false)
+
+    const unindexed = codegraphStatus({ dir: plain, toolNames: ['mcp__codegraph__codegraph_explore'] })
+    assert.equal(unindexed.indexRoot, null)
+    assert.equal(unindexed.willCallCodegraph, false)
+
+    assert.equal(codegraphStatus({ dir: indexed }).willCallCodegraph, true)
+  })
+
+  check('apply reads each agent-visible tool list at assembly time', () => {
+    const handlers = new Map()
+    const effects = []
+    let section
+    const fakeTools = { schemas: (agent) => agent.visibleTools.map((name) => ({ name })) }
+    const ctx = {
+      effect(fn) {
+        effects.push(fn())
+        return () => {}
+      },
+      on(name, handler) {
+        handlers.set(name, handler)
+        return () => {}
+      },
+      get(name) {
+        return name === 'tools' ? fakeTools : undefined
+      },
+    }
+
+    apply(ctx, { serverName: 'codegraph' })
+    const agent = {
+      session: { id: 'test-agent', header: { cwd: indexed } },
+      ctx: {
+        effect(fn) {
+          effects.push(fn())
+          return () => {}
+        },
+        systemPrompt: {
+          section(entry) {
+            section = entry
+            return () => {}
+          },
+        },
+      },
+      visibleTools: ['read', 'mcp__codegraph__codegraph_explore'],
+    }
+
+    handlers.get('agent/created')({ agent })
+    assert.ok(section)
+    assert.match(section.text(), /CodeGraph MCP server is active for this session/)
+    agent.visibleTools = ['read']
+    assert.match(section.text(), /CodeGraph index found, but its MCP tools are not active/)
+
+    handlers.get('agent/disposed')({ agent })
+    for (const cleanup of effects) if (typeof cleanup === 'function') cleanup()
+  })
 } finally {
   rmSync(scratch, { recursive: true, force: true })
 }
@@ -100,10 +229,11 @@ check('the patch inserts both rows under names the manifest owns', () => {
   assert.match(patch, /CODEGRAPH_MCP_TOOLS:/)
 })
 
-check('both locales describe the plugin', () => {
+check('both locales describe the plugin and its MCP status detection', () => {
   for (const locale of ['en', 'zh']) {
     const { meta } = JSON.parse(readFileSync(join(packageDir, `locale/${locale}.json`), 'utf8'))
     assert.ok(meta.title && meta.description, `${locale} locale lacks meta text`)
+    assert.match(meta.description, /MCP/)
   }
 })
 
