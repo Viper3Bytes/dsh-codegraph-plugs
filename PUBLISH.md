@@ -23,7 +23,7 @@ From `dshmarket`'s README (the market app, not the catalog):
 ## Preflight
 
 ```bash
-node test/check.mjs        # policy branches + prompt parser + client mapping + manifest + patch + locales + icon
+node test/check.mjs        # policy branches + live Host status + prompt parser + client mapping + manifest + patch + locales + icon
 npm pack --dry-run         # tarball contents must stay at the 9 runtime files, including client.js
 npm view dsh-plugin-codegraph-index version   # 404 = the name is still free
 ```

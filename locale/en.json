@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "CodeGraph Index Preference",
-    "description": "Detect the CodeGraph index and CodeGraph MCP status per agent: prefer CodeGraph when the index and MCP tools are available, fall back to read/grep/glob otherwise, and show the current status in the Web UI."
+    "description": "Detect the CodeGraph index and the live CodeGraph MCP status per agent: prefer CodeGraph when the index and MCP tools are available, fall back to read/grep/glob otherwise, and show both live MCP state and whether the latest prompt carried the policy in the Web UI."
   }
 }
